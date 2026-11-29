@@ -93,6 +93,7 @@ from .exceptions import (
     InvalidPrefixError,
     MissingDependenciesError,
     NoStatError,
+    NoStatPermissionError,
     OverwriteDirtyFileError,
     OverwriteNewerCloudError,
     OverwriteNewerLocalError,
@@ -846,6 +847,16 @@ class CloudPath(metaclass=CloudPathMeta):
 
         if "x" in mode and exists_on_cloud:
             raise CloudPathFileExistsError(f"Cannot open existing file ({self}) for creation.")
+
+        # exists() can be False for a file we are denied access to; appending to it or
+        # creating it exclusively would then silently replace it, so surface the denial
+        if not exists_on_cloud and ("a" in mode or "x" in mode):
+            try:
+                self.stat()
+            except NoStatPermissionError:
+                raise
+            except NoStatError:
+                pass
 
         if self.client.file_cache_mode == FileCacheMode.streaming:
             # Append (a) and update (+) modes cannot be done as pure streaming over object
@@ -1854,6 +1865,11 @@ class CloudPath(metaclass=CloudPathMeta):
         def check() -> None:
             try:
                 stats = self.stat()
+            except NoStatPermissionError:
+                # an exclusive create must not upload if it can't tell what is there
+                if exclusive:
+                    raise
+                return
             except (NoStatError, CloudPathFileNotFoundError, FileNotFoundError):
                 # nothing on the cloud to conflict with
                 return

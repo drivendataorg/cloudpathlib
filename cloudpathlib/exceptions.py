@@ -81,6 +81,10 @@ class NoStatError(CloudPathException):
     """
 
 
+class NoStatPermissionError(NoStatError):
+    """Used if access to the stats is denied, so whether the file exists may be unknown."""
+
+
 class OverwriteDirtyFileError(CloudPathException):
     pass
 
