@@ -13,7 +13,7 @@ from boto3.s3.transfer import TransferConfig
 import botocore
 from cloudpathlib import S3Client, S3Path
 from cloudpathlib.enums import FileCacheMode
-from cloudpathlib.exceptions import CloudPathException, NoStatPermissionError
+from cloudpathlib.exceptions import NoStatPermissionError
 from cloudpathlib.local import LocalS3Path
 import psutil
 
@@ -640,15 +640,7 @@ def test_overwrite_without_get_object_permission(s3_rig):
     p = s3_rig.create_cloud_path("dir_0/file0_0.txt")
 
     # the key exists, so HeadObject (which needs s3:GetObject) is denied with a 403
-    access_denied = botocore.exceptions.ClientError(
-        {
-            "Error": {"Code": "403", "Message": "Forbidden"},
-            "ResponseMetadata": {"HTTPStatusCode": 403},
-        },
-        "HeadObject",
-    )
-
-    with patch.object(p.client.client, "head_object", side_effect=access_denied):
+    with _head_object_without_get(p.client):
         with p.open("w") as f:
             f.write("overwritten without read permission")
 
@@ -674,9 +666,12 @@ def test_append_and_create_keep_existing_key_without_get_object_permission(
         p.client.file_cache_mode = cache_mode
 
     with _head_object_without_get(p.client):
-        with pytest.raises((botocore.exceptions.ClientError, CloudPathException)):
+        with pytest.raises(NoStatPermissionError) as raised:
             with p.open(mode) as f:
                 f.write(b"new" if "b" in mode else "new")
+
+    # the original S3 error stays attached for callers who need the details
+    assert isinstance(raised.value.__cause__, botocore.exceptions.ClientError)
 
     assert stored.read_bytes() == b"original"
 
