@@ -238,6 +238,9 @@ class GSClient(Client):
         blob = bucket.get_blob(cloud_path.blob)
 
         if blob is not None:
+            # GCS UI / folder marker blobs end with "/" and represent directories
+            if blob.name and blob.name.endswith("/"):
+                return "dir"
             return "file"
         else:
             prefix = cloud_path.blob

@@ -171,3 +171,47 @@ def test_bytes_multipart_part_cannot_be_uploaded_twice():
     part._finished = True
     with pytest.raises(ValueError, match="already been uploaded"):
         part._prepare_upload_request()
+
+
+def test_dir_placeholder_blob_is_dir(gs_rig, monkeypatch):
+    p_slash = gs_rig.create_cloud_path("placeholder_dir/")
+    p_no_slash = gs_rig.create_cloud_path("placeholder_dir")
+
+    if gs_rig.live_server:
+        bucket = p_slash.client.client.bucket(p_slash.bucket)
+        bucket.blob(p_slash.blob).upload_from_string("")
+    else:
+        from types import SimpleNamespace
+        from tests.mock_clients.mock_gs import MockBucket
+
+        placeholder_blob = SimpleNamespace(name=p_slash.blob, size=0)
+        orig_get_blob = MockBucket.get_blob
+        orig_list_blobs = MockBucket.list_blobs
+
+        def fake_get_blob(self, blob):
+            if blob == p_slash.blob:
+                return placeholder_blob
+            return orig_get_blob(self, blob)
+
+        def fake_list_blobs(self, max_results=None, prefix=None, delimiter=None):
+            if prefix == p_slash.blob:
+                return [placeholder_blob]
+            return orig_list_blobs(
+                self, max_results=max_results, prefix=prefix, delimiter=delimiter
+            )
+
+        monkeypatch.setattr(MockBucket, "get_blob", fake_get_blob)
+        monkeypatch.setattr(MockBucket, "list_blobs", fake_list_blobs)
+
+    assert p_no_slash.exists()
+    assert p_no_slash.is_dir()
+    assert not p_no_slash.is_file()
+
+    assert p_slash.exists()
+    assert p_slash.is_dir()
+    assert not p_slash.is_file()
+
+    regular_file = gs_rig.create_cloud_path("dir_0/file0_0.txt")
+    assert regular_file.exists()
+    assert regular_file.is_file()
+    assert not regular_file.is_dir()
