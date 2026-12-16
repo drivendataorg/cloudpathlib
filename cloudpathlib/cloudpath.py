@@ -1291,6 +1291,12 @@ class CloudPath(metaclass=CloudPathMeta):
 
     # ===========  public cloud methods, not in pathlib ===============
     def download_to(self, destination: Union[str, os.PathLike]) -> Path:
+        """Download a file or directory directly from cloud storage to `destination`.
+
+        Transfers directly from the cloud backend to `destination` without reading from or
+        populating the client's local file cache. Use `open` or `fspath` when you want cached
+        local access.
+        """
         destination = Path(destination)
 
         if not self.exists():
@@ -1358,7 +1364,13 @@ class CloudPath(metaclass=CloudPathMeta):
         source: Union[str, os.PathLike],
         force_overwrite_to_cloud: Optional[bool] = None,
     ) -> Self:
-        """Upload a file or directory to the cloud path."""
+        """Upload a file or directory from `source` directly to the cloud path.
+
+        Transfers directly from `source` to the cloud backend without writing to or updating the
+        client's local file cache. Raises `OverwriteNewerCloudError` if the cloud object is at
+        least as new as `source`, unless `force_overwrite_to_cloud=True` or the
+        `CLOUDPATHLIB_FORCE_OVERWRITE_TO_CLOUD` environment variable is set.
+        """
         source = Path(source)
 
         if source.is_dir():
