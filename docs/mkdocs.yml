@@ -18,6 +18,7 @@ nav:
   - Home: "index.md"
   - Why cloudpathlib?: "why_cloudpathlib.ipynb"
   - Authentication: "authentication.md"
+  - File recipes: "recipes.md"
   - AnyPath: "anypath-polymorphism.md"
   - HTTP URLs: "http.md"
   - Caching: "caching.ipynb"
