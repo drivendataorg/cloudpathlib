@@ -1,14 +1,15 @@
 import os
 import re
-import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional, TYPE_CHECKING
+from urllib.parse import unquote
 
 from ..cloudpath import (
     CloudPath,
     NoStatError,
-    _ensure_local_path_within_base,
+    _unescape_windows_cache_name,
+    _windows_cache_name,
     register_path_class,
 )
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 _MRAP_PATTERN = re.compile(
     r"^s3://(?P<arn>arn:aws:s3::\d{12}:accesspoint/[^/]+\.mrap)(?:/(?P<key>.*))?$"
 )
+_MRAP_CACHE_DRIVE_PATTERN = re.compile(r"arn%3aaws%3as3%3a%3a\d{12}%3aaccesspoint", re.IGNORECASE)
 
 
 @register_path_class("s3")
@@ -38,7 +40,6 @@ class S3Path(CloudPath):
     cloud_prefix: str = "s3://"
     client: "S3Client"
     _bucket: str
-    _local_path: Path
 
     @property
     def drive(self) -> str:
@@ -121,18 +122,22 @@ class S3Path(CloudPath):
     def etag(self):
         return self.client._get_metadata(self).get("etag")
 
-    @property
-    def _local(self) -> Path:
-        if hasattr(self, "_local_path"):
-            return self._local_path
-        no_prefix = self._no_prefix
-        # `:` is invalid in Windows paths; percent-encode it for MRAP ARNs
-        if sys.platform == "win32":
-            no_prefix = no_prefix.replace(":", "%3A")
-        self._local_path = _ensure_local_path_within_base(
-            self.client._local_cache_dir / no_prefix,
-            self.client._local_cache_dir,
-            self,
-            resolve=False,
-        )
-        return self._local_path
+    @classmethod
+    def _windows_cache_key(cls, key: str) -> str:
+        parts = key.split("/")
+        # Older Windows caches stored both ":" and literal "%3A" as "%3A".
+        # Neither key can safely reuse that file, even when timestamps match.
+        encoded = [_windows_cache_name(part, force="%3a" in part.lower()) for part in parts]
+        if _MRAP_PATTERN.match(f"{cls.cloud_prefix}{key}"):
+            # Preserve the existing MRAP drive. A real bucket name cannot contain "%".
+            encoded[0] = parts[0].replace(":", "%3A")
+        return "/".join(encoded)
+
+    @classmethod
+    def _unescape_windows_cache_key(cls, key: str) -> str:
+        parts = key.split("/")
+        if _MRAP_CACHE_DRIVE_PATTERN.fullmatch(parts[0]):
+            return "/".join(
+                [unquote(parts[0])] + [_unescape_windows_cache_name(part) for part in parts[1:]]
+            )
+        return super()._unescape_windows_cache_key(key)
