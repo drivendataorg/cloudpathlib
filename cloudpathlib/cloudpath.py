@@ -11,6 +11,7 @@ from pathlib import (  # type: ignore
     WindowsPath,
 )
 
+import re
 import shutil
 import sys
 from types import MethodType
@@ -35,7 +36,7 @@ from typing import (
     Union,
     cast,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from warnings import warn
 
 if TYPE_CHECKING:
@@ -102,6 +103,55 @@ if TYPE_CHECKING:
     from .client import Client
 
 from .cloudpath_info import CloudPathInfo
+
+_WINDOWS_CACHE_ESCAPE_PREFIX = "__cpl_v1__"
+# "%%" cannot begin percent-encoded text. It marks an otherwise valid literal
+# that needs a distinct cache name without expanding every "%" to "%25".
+_WINDOWS_CACHE_LITERAL_PREFIX = _WINDOWS_CACHE_ESCAPE_PREFIX + "%%"
+_WINDOWS_INVALID_CHARS = frozenset('<>:"\\|?*')
+_WINDOWS_DEVICE = re.compile(
+    r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.IGNORECASE | re.ASCII
+)
+
+
+def _windows_cache_name(name: str, *, force: bool = False) -> str:
+    """Escape a single Windows cache path component with a versioned sentinel.
+
+    Valid Windows filenames (including ordinary names and literal ``%`` sequences) stay
+    unchanged unless they start with :data:`_WINDOWS_CACHE_ESCAPE_PREFIX` (case-insensitively)
+    or the provider requests a distinct name for a valid literal with ``force``.
+    """
+    if name in ("", ".", ".."):
+        return name  # keep path components visible to the containment check
+
+    end = len(name.rstrip(" ."))
+    needs_escape = (
+        end < len(name)
+        or name[: len(_WINDOWS_CACHE_ESCAPE_PREFIX)].lower() == _WINDOWS_CACHE_ESCAPE_PREFIX
+        or any(c in _WINDOWS_INVALID_CHARS or ord(c) < 32 for c in name)
+        or bool(_WINDOWS_DEVICE.fullmatch(name.partition(".")[0].rstrip(" ")))
+    )
+    if not needs_escape:
+        return _WINDOWS_CACHE_LITERAL_PREFIX + name if force else name
+
+    encoded = "".join(
+        (
+            f"%{ord(c):02X}"
+            if c == "%" or c in _WINDOWS_INVALID_CHARS or ord(c) < 32 or i >= end
+            else c
+        )
+        for i, c in enumerate(name)
+    )
+    return _WINDOWS_CACHE_ESCAPE_PREFIX + encoded
+
+
+def _unescape_windows_cache_name(name: str) -> str:
+    """Recover the original cloud path component from :func:`_windows_cache_name`."""
+    if name.startswith(_WINDOWS_CACHE_LITERAL_PREFIX):
+        return name[len(_WINDOWS_CACHE_LITERAL_PREFIX) :]
+    if name.startswith(_WINDOWS_CACHE_ESCAPE_PREFIX):
+        return unquote(name[len(_WINDOWS_CACHE_ESCAPE_PREFIX) :])
+    return name
 
 
 def _ensure_local_path_within_base(
@@ -1704,11 +1754,26 @@ class CloudPath(metaclass=CloudPathMeta):
                 shutil.rmtree(local)
 
     # ===========  private cloud methods ===============
+    @classmethod
+    def _windows_cache_key(cls, key: str) -> str:
+        """Map a slash-separated cloud key to Windows-safe relative cache path segments."""
+        return "/".join(_windows_cache_name(part) for part in key.split("/"))
+
+    @classmethod
+    def _unescape_windows_cache_key(cls, key: str) -> str:
+        """Inverse of :meth:`_windows_cache_key` for slash-separated relative cache keys."""
+        return "/".join(_unescape_windows_cache_name(part) for part in key.split("/"))
+
     @property
     def _local(self) -> Path:
         """Cached local version of the file."""
+        return self._local_cache_path(self._no_prefix)
+
+    def _local_cache_path(self, key: str) -> Path:
+        if sys.platform == "win32":
+            key = self._windows_cache_key(key)
         return _ensure_local_path_within_base(
-            self.client._local_cache_dir / self._no_prefix,
+            self.client._local_cache_dir / key,
             self.client._local_cache_dir,
             self,
             resolve=False,

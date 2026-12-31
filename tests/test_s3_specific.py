@@ -1,10 +1,13 @@
 from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timezone
 from itertools import islice
 from multiprocessing import Manager
 import os
+from pathlib import Path
+import pickle
 from time import sleep
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from urllib.parse import urlparse, parse_qs
 import pytest
@@ -590,14 +593,54 @@ def test_mrap_file_operations(s3_rig):
     assert not new_file.exists()
 
 
-def test_mrap_local_path_windows_encoding(monkeypatch, s3_rig):
-    """On Windows, colons in MRAP ARNs must be percent-encoded in the local cache path."""
-    import cloudpathlib.s3.s3path as s3path_module
+@pytest.mark.no_seed_assets
+def test_mrap_local_path_windows_encoding(monkeypatch, s3_rig, tmp_path):
+    """Keep the original ARN directory and escape only the individual key components."""
+    monkeypatch.setattr("sys.platform", "win32")
+    client = s3_rig.client_class(local_cache_dir=tmp_path)
+    for key in ("some/key.txt", "dir:1/a:b.txt", "dir%3A1/a%3Ab.txt", "%3A" * 52):
+        path = client.CloudPath(f"s3://{_MRAP_ARN}/{key}")
+        cached = path._local.relative_to(tmp_path).as_posix()
+        assert cached.startswith(_MRAP_ARN.replace(":", "%3A") + "/")
+        assert ":" not in cached
+        assert len(path._local.name) <= 255
+        assert S3Path._unescape_windows_cache_key(cached) == f"{_MRAP_ARN}/{key}"
 
-    monkeypatch.setattr(s3path_module.sys, "platform", "win32")
-    client = s3_rig.client_class()
-    p = client.CloudPath(f"s3://{_MRAP_ARN}/some/key.txt")
-    # strip drive (e.g. "C:") since it legitimately contains a colon on Windows
-    local_no_drive = str(p._local)[len(p._local.drive) :]
-    assert ":" not in local_no_drive, f"Colon found in local path on simulated Windows: {p._local}"
-    assert "%3A" in local_no_drive
+
+@pytest.mark.no_seed_assets
+def test_windows_s3_legacy_cache(monkeypatch, tmp_path):
+    """Even a matching timestamp cannot identify which object the old cache contains."""
+    monkeypatch.setattr("sys.platform", "win32")
+    modified = datetime(2024, 6, 4, tzinfo=timezone.utc)
+    legacy = tmp_path / "bucket" / "x%3Ay"
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"legacy")
+    os.utime(legacy, (modified.timestamp(), modified.timestamp()))
+
+    def download(path, local_path):
+        Path(local_path).write_bytes(path.key.encode())
+        return Path(local_path)
+
+    client = S3Client(boto3_session=Mock(), local_cache_dir=tmp_path)
+    client._exists = lambda cp: True
+    client._is_file_or_dir = lambda cp: "file"
+    client._get_metadata = lambda cp: {"size": len(cp.key), "last_modified": modified}
+    client._download_file = download
+
+    for key in ("x%3Ay", "x:y", "x%3Ay"):
+        assert client.CloudPath(f"s3://bucket/{key}").read_bytes() == key.encode()
+    assert legacy.read_bytes() == b"legacy"
+
+
+@pytest.mark.no_seed_assets
+def test_s3_local_path_not_stale_after_pickle(monkeypatch, tmp_path):
+    """Unpickled S3Path uses the active default client's cache directory, not a stale cached one."""
+    c1 = S3Client(boto3_session=Mock(), local_cache_dir=tmp_path / "cache1")
+    c2 = S3Client(boto3_session=Mock(), local_cache_dir=tmp_path / "cache2")
+    p = c1.CloudPath("s3://bucket/dir/file:1.txt")
+    assert p._local.is_relative_to(tmp_path / "cache1")
+
+    raw = pickle.dumps(p)
+    monkeypatch.setattr(S3Client, "_default_client", c2)
+    restored = pickle.loads(raw)
+    assert restored._local.is_relative_to(tmp_path / "cache2")

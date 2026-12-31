@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 from google.api_core.exceptions import TooManyRequests
 import pytest
@@ -450,6 +452,88 @@ def test_environment_variables_force_overwrite_to(rig: CloudProviderTestRig, tmp
 
     finally:
         os.environ["CLOUDPATHLIB_FORCE_OVERWRITE_TO_CLOUD"] = original_env_setting
+
+
+@pytest.mark.no_seed_assets
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_cache_filename(rig: CloudProviderTestRig, monkeypatch, tmp_path, platform):
+    from cloudpathlib import S3Path
+
+    client = rig.client_class(local_cache_dir=tmp_path, **rig.required_client_kwargs)
+    suffix = ";v=1?q=2#part" if rig.cloud_prefix in ("http://", "https://") else ""
+    keys = ["dir:1/12:34:56.csv", "dir%3A1/12%3A34%3A56.csv", "data/50%.csv", "data/plain.csv"]
+    paths = [rig.create_cloud_path(key + suffix, client=client) for key in keys]
+    monkeypatch.setattr("sys.platform", platform)
+
+    for path, key in zip(paths, keys):
+        assert str(path).endswith(key + suffix)
+        cached = "/".join(path._local.relative_to(tmp_path).parts[-2:])
+        if platform == "win32":
+            assert ":" not in cached
+            assert path._unescape_windows_cache_key(cached) == key
+            if ":" in key or (isinstance(path, S3Path) and "%3A" in key):
+                assert cached != key
+                continue
+        assert cached == key
+    assert paths[0]._local != paths[1]._local
+
+
+def test_windows_cache_filename_special_characters():
+    from cloudpathlib.cloudpath import _unescape_windows_cache_name, _windows_cache_name
+
+    for valid in ("", ".", "..", "50%", "file%3A.txt", "%C3%A9" * 26 + ".txt", "COM10", "café"):
+        assert _windows_cache_name(valid) == valid
+
+    for name in (
+        'a<>"\\|?*\x01',
+        "nul\x00byte",
+        "report. ",
+        "...",
+        "CON",
+        "nul.txt",
+        "CONOUT$",
+        "COM¹",
+        "LPT1.csv",
+        "CON .txt",
+        "a:b%3A",
+        "__CPL_V1__a%3Ab",
+    ):
+        cached = _windows_cache_name(name)
+        assert cached != name
+        assert not cached.endswith((" ", "."))
+        assert not any(c in '<>:"\\|?*' or ord(c) < 32 for c in cached)
+        assert _unescape_windows_cache_name(cached) == name
+
+
+@pytest.mark.no_seed_assets
+def test_windows_azure_cached_io(monkeypatch, tmp_path):
+    """A timestamp must not read or replace a file with a literal percent escape."""
+    from cloudpathlib import AzureBlobClient
+
+    monkeypatch.setattr("sys.platform", "win32")
+    modified = datetime(2024, 6, 4, tzinfo=timezone.utc)
+    cached = tmp_path / "cont" / "2024-06-04T07%3A37%3A27Z.txt"
+    cached.parent.mkdir()
+    cached.write_bytes(b"literal")
+    os.utime(cached, (modified.timestamp(), modified.timestamp()))
+
+    service = Mock()
+    stream = service.get_blob_client.return_value.download_blob.return_value
+    stream.readinto.side_effect = lambda dest: dest.write(b"timestamp")
+    client = AzureBlobClient(
+        blob_service_client=service, data_lake_client=Mock(), local_cache_dir=tmp_path
+    )
+    client._exists = lambda cp: True
+    client._is_file_or_dir = lambda cp: "file"
+    client._get_metadata = lambda cp: {"size": 9, "last_modified": modified}
+
+    path = client.CloudPath("az://cont/2024-06-04T07:37:27Z.txt")
+    with path.open("rb") as f:
+        assert f.read() == b"timestamp"
+    assert path.blob == "2024-06-04T07:37:27Z.txt"
+    assert Path(path.fspath).read_bytes() == b"timestamp"
+    assert not client._partial_filename(path._local).exists()
+    assert cached.read_bytes() == b"literal"
 
 
 def test_manual_cache_clearing(rig: CloudProviderTestRig):
